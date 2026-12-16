@@ -6,15 +6,17 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import sys
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from haoai_backend.generation_contracts.records import GenerationResultReceipt
 from haoai_backend.generation_contracts.types import (
     ClaimAuthority,
     CommittedIntent,
@@ -28,6 +30,9 @@ from haoai_backend.generation_contracts.types import (
 )
 from haoai_backend.generation_core.base_schema import AITaskRow, UserRow
 from haoai_backend.generation_core.claims import SqlAlchemyImageSingleClaims
+from haoai_backend.generation_core.image_single_cancellation import (
+    SqlAlchemyImageSingleCancellation,
+)
 from haoai_backend.generation_core.image_single_intents import (
     SqlAlchemyImageSingleIntents,
 )
@@ -39,6 +44,9 @@ from haoai_backend.generation_credentials.application import (
     build_credential_registry,
 )
 from haoai_backend.generation_credentials.domain import CredentialCrypto, HmacProofAuthority
+from haoai_backend.generation_credentials.execution_snapshot import (
+    VerifiedImageExecutionInput,
+)
 from haoai_backend.generation_providers.image.openai_provider import (
     build_original_openai_image_provider,
 )
@@ -79,6 +87,12 @@ class _StorageOutcome:
 
 class _ExecutionAuthorityLost(RuntimeError):
     pass
+
+
+class _MediaAccessGuard(Protocol):
+    def is_live(self) -> bool: ...
+
+    def require_live(self) -> None: ...
 
 
 class _AuthorityGuard:
@@ -168,6 +182,55 @@ class _AuthorityGuard:
             raise _ExecutionAuthorityLost
 
 
+class _OriginalResultContinuationGuard:
+    """Revalidate only the authority to preserve this original response."""
+
+    def __init__(
+        self,
+        cancellation: SqlAlchemyImageSingleCancellation,
+        claim: ClaimAuthority,
+        intent: CommittedIntent,
+        verified: VerifiedImageExecutionInput,
+        fulfilled_at: datetime,
+    ) -> None:
+        self._cancellation = cancellation
+        self._claim = claim
+        self._intent = intent
+        self._verified = verified
+        self._fulfilled_at = fulfilled_at
+
+    def is_live(self) -> bool:
+        return self._cancellation.allows_original_result_continuation(
+            self._claim, self._intent, self._verified, self._fulfilled_at
+        )
+
+    def require_live(self) -> None:
+        if not self.is_live():
+            raise _ExecutionAuthorityLost
+
+
+class _OriginalResultMediaAccessGuard:
+    """Permit media handling only under the live claim or its proven continuation."""
+
+    def __init__(
+        self,
+        authority_guard: _AuthorityGuard,
+        continuation_guard: _OriginalResultContinuationGuard | None,
+    ) -> None:
+        self._authority_guard = authority_guard
+        self._continuation_guard = continuation_guard
+
+    def is_live(self) -> bool:
+        return self._authority_guard.is_live() or (
+            self._continuation_guard is not None
+            and self._continuation_guard.is_live()
+        )
+
+    def require_live(self) -> None:
+        if not self.is_live():
+            raise _ExecutionAuthorityLost
+
+
 class _GatedHttpClient:
     def __init__(self, client: object, guard: _AuthorityGuard) -> None:
         self._client = client
@@ -205,7 +268,7 @@ class _GatedHttpContext:
 
 
 class _GatedPublicFetcher:
-    def __init__(self, fetcher: object, guard: _AuthorityGuard) -> None:
+    def __init__(self, fetcher: object, guard: _MediaAccessGuard) -> None:
         self._fetcher = fetcher
         self._guard = guard
 
@@ -223,9 +286,11 @@ class ImageSingleExecutor:
         self,
         configuration: GenerationRuntimeConfig,
         registry_capabilities: RegistryCapabilities,
+        cancellation: SqlAlchemyImageSingleCancellation,
     ) -> None:
         self._configuration = configuration
         self._registry_capabilities = registry_capabilities
+        self._cancellation = cancellation
         self._execution_port: SqlAlchemyImageSingleClaims | None = None
 
     def bind_execution_port(self, execution_port: object) -> None:
@@ -342,15 +407,13 @@ class ImageSingleExecutor:
             return results.mark_unknown(claim, intent, verified)
 
         if isinstance(provider_result, Failure):
-            if not guard.is_live():
-                return "ownership_lost"
-            return results.fail(
+            return self._settle_provider_failure(
+                results,
                 claim,
                 intent,
                 verified,
-                code=provider_result.code,
-                safe_detail=provider_result.safe_detail,
-                provider_request_started=guard.provider_request_started,
+                provider_result,
+                guard,
             )
         if isinstance(provider_result, UnknownCreate):
             return (
@@ -365,12 +428,81 @@ class ImageSingleExecutor:
                 else "ownership_lost"
             )
 
-        if not guard.is_live():
-            self._record_provider_observation(
-                results, claim, intent, verified, provider_result
+        fulfilled_at = self._configuration.db_clock()
+        continuation_guard = (
+            _OriginalResultContinuationGuard(
+                self._cancellation, claim, intent, verified, fulfilled_at
             )
-            return "ownership_lost"
-        storage = self._store_provider_media(provider_result, guard)
+            if _aware_datetime(fulfilled_at)
+            else None
+        )
+        media_guard = _OriginalResultMediaAccessGuard(guard, continuation_guard)
+        storage = self._store_provider_media(provider_result, media_guard)
+        return self._settle_stored_result(
+            results,
+            claim,
+            intent,
+            verified,
+            storage,
+            fulfilled_at,
+            guard,
+            continuation_guard,
+        )
+
+    def _settle_provider_failure(
+        self,
+        results: SqlAlchemyImageSingleResults,
+        claim: ClaimAuthority,
+        intent: CommittedIntent,
+        verified: VerifiedImageExecutionInput,
+        failure: Failure,
+        guard: _AuthorityGuard,
+    ) -> None | Literal["pending", "ownership_lost", "recorded"]:
+        explicit_rejection = (
+            failure.code == "provider_rejected" and guard.provider_request_started
+        )
+        received_at = (
+            self._configuration.db_clock() if explicit_rejection else None
+        )
+
+        if guard.is_live():
+            outcome = results.fail(
+                claim,
+                intent,
+                verified,
+                code=failure.code,
+                safe_detail=failure.safe_detail,
+                provider_request_started=guard.provider_request_started,
+            )
+        else:
+            outcome = "ownership_lost"
+
+        if outcome not in {"ownership_lost", "pending"}:
+            return outcome
+        if not explicit_rejection or not _aware_datetime(received_at):
+            return outcome
+        return self._cancellation.record_original_provider_failure(
+            claim,
+            intent,
+            verified,
+            failure,
+            received_at,
+            provider_request_started=True,
+        )
+
+    def _settle_stored_result(
+        self,
+        results: SqlAlchemyImageSingleResults,
+        claim: ClaimAuthority,
+        intent: CommittedIntent,
+        verified: VerifiedImageExecutionInput,
+        storage: _StorageOutcome,
+        fulfilled_at: datetime,
+        guard: _AuthorityGuard,
+        continuation_guard: _OriginalResultContinuationGuard | None,
+    ) -> GenerationResultReceipt | None | Literal[
+        "pending", "ownership_lost", "recorded"
+    ]:
         if storage.stored is None:
             if storage.observation is not None:
                 results.record_unknown_observation(
@@ -385,6 +517,13 @@ class ImageSingleExecutor:
                 return "ownership_lost"
             return results.mark_unknown(claim, intent, verified)
         if not guard.is_live():
+            if (
+                continuation_guard is not None
+                and continuation_guard.is_live()
+            ):
+                return self._cancellation.record_original_result(
+                    claim, intent, verified, storage.stored, fulfilled_at
+                )
             stored_observation = _observation_for_stored(storage.stored)
             if stored_observation is not None:
                 results.record_unknown_observation(
@@ -398,6 +537,13 @@ class ImageSingleExecutor:
             return "ownership_lost"
         outcome = results.complete(claim, intent, verified, storage.stored)
         if outcome in {"ownership_lost", "pending"}:
+            if (
+                continuation_guard is not None
+                and continuation_guard.is_live()
+            ):
+                return self._cancellation.record_original_result(
+                    claim, intent, verified, storage.stored, fulfilled_at
+                )
             stored_observation = _observation_for_stored(storage.stored)
             if stored_observation is not None:
                 results.record_unknown_observation(
@@ -521,7 +667,7 @@ class ImageSingleExecutor:
         return credential
 
     def _store_provider_media(
-        self, result: MediaResult, guard: _AuthorityGuard
+        self, result: MediaResult, guard: _MediaAccessGuard
     ) -> _StorageOutcome:
         if result.media_kind != "image" or not isinstance(result.locator, str):
             return _StorageOutcome(None, None)
@@ -581,7 +727,7 @@ class ImageSingleExecutor:
         return _StorageOutcome(stored, observation)
 
     def _read_provider_image(
-        self, locator: str, guard: _AuthorityGuard
+        self, locator: str, guard: _MediaAccessGuard
     ) -> tuple[bytes, str] | None:
         if locator.startswith("data:"):
             parsed = _decode_image_data_uri(locator)

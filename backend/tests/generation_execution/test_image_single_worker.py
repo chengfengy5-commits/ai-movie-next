@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import asyncio
 from dataclasses import replace
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,8 @@ from pathlib import Path
 from threading import Event, Thread
 
 import pytest
+import httpx
+from fastapi import FastAPI
 
 from sqlalchemy import delete, event, func, insert, select, update
 from sqlalchemy.orm import Session
@@ -35,6 +38,9 @@ from haoai_backend.generation_core.admission_receipts import AdmissionStaged
 from haoai_backend.generation_core.image_single_results import (
     SqlAlchemyImageSingleResults,
 )
+from haoai_backend.generation_core.image_single_cancellation import (
+    SqlAlchemyImageSingleCancellation,
+)
 from haoai_backend.generation_core.schema import GenerationResultReceiptRow
 from haoai_backend.generation_runtime.assembly import (
     GenerationWorkerConfiguration,
@@ -44,6 +50,9 @@ from haoai_backend.generation_credentials.application import (
     RegistryCapabilities,
     build_credential_registry,
 )
+from haoai_backend.shared.identity import TrustedActor
+from haoai_backend.task_observation.http import build_task_observation_router
+from haoai_backend.task_observation.persistence import SqlAlchemyTaskObservationUnitOfWork
 import test_admission_staging as admission_staging_module
 import haoai_backend.generation_providers.image.openai_provider as openai_provider_module
 from test_admission_staging import (
@@ -247,6 +256,17 @@ def _run_in_thread(runtime, outcomes: list[object]) -> Thread:
     )
     thread.start()
     return thread
+
+
+def _send_task_observation(app: FastAPI, path: str) -> httpx.Response:
+    async def perform() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://image-single-worker.test",
+        ) as client:
+            return await client.get(path)
+
+    return asyncio.run(perform())
 
 
 @pytest.mark.parametrize("credential_state", ("none", "exception", "wrong_principal"))
@@ -677,6 +697,836 @@ def test_registered_worker_runs_one_provider_post_and_commits_original_result(
         assert evidence.result_location == stores[0].locator
         assert reader.execute(select(func.count()).select_from(CreditLogRow)).scalar_one() >= 1
         assert reader.execute(select(func.count()).select_from(UserCreditRow)).scalar_one() == 1
+    environment.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("due_before_cancel", "lose_commit_ack"),
+    ((False, False), (False, True), (True, False)),
+)
+def test_worker_preserves_original_image_when_cancelled_during_provider_request(
+    tmp_path: Path,
+    monkeypatch,
+    due_before_cancel: bool,
+    lose_commit_ack: bool,
+) -> None:
+    environment, task_id = _admitted_image_task(
+        tmp_path, monkeypatch, "image-worker-cancel-during-provider-request"
+    )
+    with Session(environment.engine) as reader:
+        owner_id = reader.execute(
+            select(AITaskRow.user_id).where(AITaskRow.id == task_id)
+        ).scalar_one()
+    actor = TrustedActor(user_id=owner_id)
+    clock_state = {
+        "now": datetime(2026, 10, 16, 2, 0, tzinfo=timezone.utc)
+    }
+    identifier = 0
+
+    def new_cancel_id() -> str:
+        nonlocal identifier
+        identifier += 1
+        return f"image-cancel-{identifier:04d}"
+
+    cancellation = SqlAlchemyImageSingleCancellation(
+        session_factory=lambda: Session(environment.engine),
+        db_clock=lambda: clock_state["now"],
+        id_factory=new_cancel_id,
+        crypto=environment.capabilities.crypto,
+        proof_authority=environment.capabilities.proof_authority,
+    )
+    stores: list[StoredMedia] = []
+    record_calls: list[tuple[object, ...]] = []
+    original_record_result = SqlAlchemyImageSingleCancellation.record_original_result
+
+    def capture_record_result(self, *args):
+        result = original_record_result(self, *args)
+        record_calls.append((self, *args))
+        return result
+
+    monkeypatch.setattr(
+        SqlAlchemyImageSingleCancellation,
+        "record_original_result",
+        capture_record_result,
+    )
+
+    ack_state = {"receipt_inserted": False, "raised": False}
+
+    def recognize_receipt_insert(conn, cursor, statement, parameters, context, executemany):
+        normalized = " ".join(statement.lower().split())
+        if normalized.startswith("insert into generation_result_receipts"):
+            ack_state["receipt_inserted"] = True
+
+    def lose_ack_after_commit(_session):
+        if (
+            lose_commit_ack
+            and ack_state["receipt_inserted"]
+            and not ack_state["raised"]
+        ):
+            ack_state["raised"] = True
+            raise RuntimeError("fixture lost result commit acknowledgement")
+
+    event.listen(environment.engine, "after_cursor_execute", recognize_receipt_insert)
+    event.listen(Session, "after_commit", lose_ack_after_commit)
+    runtime_config, provider_calls = _runtime_configuration(
+        environment, _provider_body(), stores
+    )
+
+    class CancelOnRequestClient:
+        async def request(self, method, url, *, headers=None, content=None, **kwargs):
+            provider_calls.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": headers or {},
+                    "content": content,
+                    "timeout_seconds": kwargs.get("timeout_seconds"),
+                    "follow_redirects": kwargs.get("follow_redirects"),
+                }
+            )
+            clock_state["now"] = datetime(
+                2026,
+                10,
+                16,
+                4 if due_before_cancel else 2,
+                0,
+                1 if due_before_cancel else 31,
+                tzinfo=timezone.utc,
+            )
+            assert cancellation.cancel_owned(actor, task_id) == (
+                "terminal_projection" if due_before_cancel else "settled"
+            )
+            return _Response(_provider_body(), 200)
+
+    runtime_config = replace(
+        runtime_config,
+        db_clock=lambda: clock_state["now"],
+        http_client_factory=lambda: _HttpClientContext(CancelOnRequestClient()),
+    )
+    runtime = build_generation_worker_runtime(
+        GenerationWorkerConfiguration(runtime_config, environment.capabilities)
+    )
+
+    try:
+        outcome = runtime.run_claimed_once("image-single")
+    finally:
+        event.remove(environment.engine, "after_cursor_execute", recognize_receipt_insert)
+        event.remove(Session, "after_commit", lose_ack_after_commit)
+
+    assert len(provider_calls) == 1
+    assert provider_calls[0]["method"] == "POST"
+    assert len(stores) == 1
+    assert len(record_calls) == 1
+    assert ack_state["raised"] is lose_commit_ack
+    replayed = record_calls[0][0].record_original_result(*record_calls[0][1:])
+    assert replayed == outcome
+    with Session(environment.engine) as reader:
+        task = reader.execute(
+            select(AITaskRow).where(AITaskRow.id == task_id)
+        ).scalar_one()
+        unit = reader.execute(
+            select(BillingUnitRow).where(BillingUnitRow.task_id == task_id)
+        ).scalar_one()
+        receipt = reader.execute(
+            select(GenerationResultReceiptRow.__table__).where(
+                GenerationResultReceiptRow.__table__.c.task_id == task_id
+            )
+        ).mappings().one()
+        evidence = reader.execute(
+            select(ResultEvidenceRow.__table__).where(
+                ResultEvidenceRow.__table__.c.id == receipt["evidence_id"]
+            )
+        ).mappings().one()
+        task_result = json.loads(task.result)
+        assert task.status == ("failed" if due_before_cancel else "cancelled")
+        assert task_result["code"] == (
+            "result_unconfirmed" if due_before_cancel else "user_cancelled"
+        )
+        if due_before_cancel:
+            assert task_result["message"] == "图片生成结果未能在期限内确认"
+            assert task_result["status"] == "failed"
+        assert task_result["result_ref"] == receipt["result_ref"]
+        assert task_result["url"] == receipt["recoverable_locator"] == stores[0].locator
+        assert task_result["content_digest"] == receipt["content_digest"] == stores[0].content_digest
+        expected_billing = "refunded" if due_before_cancel else "charged"
+        assert unit.billing_status == task.billing_status == expected_billing
+        assert unit.refunded_amount == (3 if due_before_cancel else 0)
+        assert unit.result_status == ("failed" if due_before_cancel else "succeeded")
+        assert receipt["submission_id"]
+        assert receipt["selected_attempt_id"]
+        assert receipt["automatic_application_allowed"] is False
+        assert receipt["late_disposition"] == (
+            "stopped_late_generation" if due_before_cancel else "user_cancelled"
+        )
+        assert receipt["policy_stop_disposition"] is None
+        assert evidence["validity"] == "valid"
+        assert evidence["application_status"] == "pending"
+        assert evidence["result_location"] == stores[0].locator
+        assert reader.execute(
+            select(func.count()).select_from(GenerationResultReceiptRow)
+        ).scalar_one() == 1
+        assert reader.execute(
+            select(func.count()).select_from(ResultEvidenceRow).where(
+                ResultEvidenceRow.submission_id == receipt["submission_id"]
+            )
+        ).scalar_one() == 1
+        assert reader.execute(
+            select(func.count()).select_from(CreditLogRow).where(
+                CreditLogRow.task_id == task_id,
+                CreditLogRow.type == "refund",
+            )
+        ).scalar_one() == (1 if due_before_cancel else 0)
+
+    def resolve_actor(_request) -> TrustedActor:
+        return actor
+
+    app = FastAPI()
+    app.include_router(
+        build_task_observation_router(
+            uow_factory=lambda: SqlAlchemyTaskObservationUnitOfWork(
+                Session(environment.engine)
+            ),
+            resolve_account_actor=resolve_actor,
+            resolve_active_actor=resolve_actor,
+            image_single_cancellation=cancellation,
+        )
+    )
+    owner_receipt = _send_task_observation(app, f"/api/chat/tasks?task_id={task_id}")
+    assert owner_receipt.status_code == 200, owner_receipt.text
+    assert json.loads(owner_receipt.json()["result"]) == task_result
+    assert outcome not in {"pending", "ownership_lost"}
+    environment.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("unknown_create", "due_before_response"),
+    ((False, False), (True, False), (False, True)),
+)
+def test_cancelled_original_provider_failure_is_recorded_without_refund_or_retry(
+    tmp_path: Path,
+    monkeypatch,
+    unknown_create: bool,
+    due_before_response: bool,
+) -> None:
+    environment, task_id = _admitted_image_task(
+        tmp_path,
+        monkeypatch,
+        "image-worker-cancelled-provider-failure" if not unknown_create
+        else "image-worker-cancelled-unknown-create",
+    )
+    with Session(environment.engine) as reader:
+        owner_id = reader.execute(
+            select(AITaskRow.user_id).where(AITaskRow.id == task_id)
+        ).scalar_one()
+    actor = TrustedActor(user_id=owner_id)
+    clock_state = {"now": datetime(2026, 10, 16, 2, 0, tzinfo=timezone.utc)}
+    identifier = 0
+
+    def new_cancel_id() -> str:
+        nonlocal identifier
+        identifier += 1
+        return f"image-cancel-failure-{identifier:03d}"
+
+    cancellation = SqlAlchemyImageSingleCancellation(
+        session_factory=lambda: Session(environment.engine),
+        db_clock=lambda: clock_state["now"],
+        id_factory=new_cancel_id,
+        crypto=environment.capabilities.crypto,
+        proof_authority=environment.capabilities.proof_authority,
+    )
+    failure_calls: list[tuple[object, ...]] = []
+    original_record_failure = SqlAlchemyImageSingleCancellation.record_original_provider_failure
+
+    def capture_record_failure(self, *args, **kwargs):
+        result = original_record_failure(self, *args, **kwargs)
+        failure_calls.append((self, args, kwargs))
+        return result
+
+    monkeypatch.setattr(
+        SqlAlchemyImageSingleCancellation,
+        "record_original_provider_failure",
+        capture_record_failure,
+    )
+    stores: list[StoredMedia] = []
+    runtime_config, provider_calls = _runtime_configuration(
+        environment, _provider_body(), stores
+    )
+
+    class CancelOnRequestClient:
+        async def request(self, method, url, *, headers=None, content=None, **kwargs):
+            provider_calls.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": headers or {},
+                    "content": content,
+                    "timeout_seconds": kwargs.get("timeout_seconds"),
+                    "follow_redirects": kwargs.get("follow_redirects"),
+                }
+            )
+            clock_state["now"] = datetime(
+                2026,
+                10,
+                16,
+                4 if due_before_response else 2,
+                0,
+                1 if due_before_response else 31,
+                tzinfo=timezone.utc,
+            )
+            assert cancellation.cancel_owned(actor, task_id) == (
+                "terminal_projection" if due_before_response else "settled"
+            )
+            if unknown_create:
+                raise RuntimeError("fixture transport outcome became unknown")
+            return _Response(b'{"error":"rejected"}', 400)
+
+    runtime_config = replace(
+        runtime_config,
+        db_clock=lambda: clock_state["now"],
+        http_client_factory=lambda: _HttpClientContext(CancelOnRequestClient()),
+    )
+    runtime = build_generation_worker_runtime(
+        GenerationWorkerConfiguration(runtime_config, environment.capabilities)
+    )
+    outcome = runtime.run_claimed_once("image-single")
+
+    assert len(provider_calls) == 1
+    assert provider_calls[0]["method"] == "POST"
+    assert stores == []
+    with Session(environment.engine) as reader:
+        task = reader.execute(
+            select(AITaskRow).where(AITaskRow.id == task_id)
+        ).scalar_one()
+        unit = reader.execute(
+            select(BillingUnitRow).where(BillingUnitRow.task_id == task_id)
+        ).scalar_one()
+        step = reader.execute(
+            select(ExecutionStepRow).where(ExecutionStepRow.billing_unit_id == unit.id)
+        ).scalar_one()
+        submission = reader.execute(
+            select(ExternalSubmissionRow).where(ExternalSubmissionRow.step_id == step.id)
+        ).scalar_one()
+        evidence_rows = reader.execute(
+            select(ResultEvidenceRow.__table__).where(
+                ResultEvidenceRow.__table__.c.submission_id == submission.id
+            )
+        ).mappings().all()
+        task_result = json.loads(task.result)
+        assert task.status == ("failed" if due_before_response else "cancelled")
+        assert task_result["code"] == (
+            "result_unconfirmed" if due_before_response else "user_cancelled"
+        )
+        if due_before_response:
+            assert task_result["message"] == "图片生成结果未能在期限内确认"
+            assert task_result["status"] == "failed"
+        assert task.billing_status == unit.billing_status == (
+            "refunded" if due_before_response else "charged"
+        )
+        assert unit.refunded_amount == (3 if due_before_response else 0)
+        assert unit.result_status == ("failed" if due_before_response else "pending")
+        assert step.execution_status == ("failed" if due_before_response else "submitting")
+        assert submission.submission_status == (
+            "unknown" if due_before_response else "submitting"
+        )
+        assert submission.external_task_id is None
+        assert reader.execute(
+            select(func.count()).select_from(CreditLogRow).where(
+                CreditLogRow.task_id == task_id,
+                CreditLogRow.type == "refund",
+            )
+        ).scalar_one() == (1 if due_before_response else 0)
+        assert reader.execute(
+            select(func.count()).select_from(GenerationResultReceiptRow).where(
+                GenerationResultReceiptRow.task_id == task_id
+            )
+        ).scalar_one() == 0
+        if unknown_create:
+            assert outcome == "ownership_lost"
+            assert failure_calls == []
+            assert evidence_rows == []
+            assert "provider_failure" not in task_result
+        else:
+            assert outcome == "recorded"
+            assert len(failure_calls) == 1
+            assert len(evidence_rows) == 1
+            evidence = evidence_rows[0]
+            failure = task_result["provider_failure"]
+            assert failure["kind"] == "provider_failure"
+            assert failure["code"] == "provider_rejected"
+            assert failure["safe_detail"] == "图片生成失败 (400)"
+            assert failure["submission_id"] == submission.id
+            assert failure["request_digest"] == submission.request_digest
+            assert failure["disposition"] == (
+                "stopped_late_generation" if due_before_response else "user_cancelled"
+            )
+            assert failure["evidence_id"] == evidence["id"]
+            assert failure["evidence_digest"] == evidence["payload_digest"]
+            assert evidence["evidence_key"] == (
+                f"image-single-provider-failure-v1:{submission.id}"
+            )
+            assert evidence["evidence_kind"] == "provider_failure"
+            assert evidence["validity"] == "valid"
+            assert evidence["result_location"] is None
+            assert failure_calls[0][0].record_original_provider_failure(
+                *failure_calls[0][1], **failure_calls[0][2]
+            ) == "recorded"
+            assert reader.execute(
+                select(func.count()).select_from(ResultEvidenceRow).where(
+                    ResultEvidenceRow.submission_id == submission.id
+                )
+            ).scalar_one() == 1
+
+    def resolve_actor(_request) -> TrustedActor:
+        return actor
+
+    app = FastAPI()
+    app.include_router(
+        build_task_observation_router(
+            uow_factory=lambda: SqlAlchemyTaskObservationUnitOfWork(
+                Session(environment.engine)
+            ),
+            resolve_account_actor=resolve_actor,
+            resolve_active_actor=resolve_actor,
+            image_single_cancellation=cancellation,
+        )
+    )
+    owner_receipt = _send_task_observation(app, f"/api/chat/tasks?task_id={task_id}")
+    assert owner_receipt.status_code == 200, owner_receipt.text
+    assert json.loads(owner_receipt.json()["result"]) == task_result
+    environment.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("cancel_stage", "cross_deadline"),
+    (
+        ("media_fetch", False),
+        ("media_store", False),
+        ("before_complete", False),
+        ("media_fetch", True),
+        ("media_store", True),
+        ("before_complete", True),
+    ),
+)
+def test_worker_preserves_original_media_when_cancel_races_storage_or_completion(
+    tmp_path: Path,
+    monkeypatch,
+    cancel_stage: str,
+    cross_deadline: bool,
+) -> None:
+    environment, task_id = _admitted_image_task(
+        tmp_path, monkeypatch, f"image-worker-cancel-race-{cancel_stage}"
+    )
+    with Session(environment.engine) as reader:
+        owner_id = reader.execute(
+            select(AITaskRow.user_id).where(AITaskRow.id == task_id)
+        ).scalar_one()
+    actor = TrustedActor(user_id=owner_id)
+    clock_state = {"now": datetime(2026, 10, 16, 2, 0, tzinfo=timezone.utc)}
+    identifier = 0
+
+    def new_cancel_id() -> str:
+        nonlocal identifier
+        identifier += 1
+        return f"image-cancel-race-{identifier:03d}"
+
+    cancellation = SqlAlchemyImageSingleCancellation(
+        session_factory=lambda: Session(environment.engine),
+        db_clock=lambda: clock_state["now"],
+        id_factory=new_cancel_id,
+        crypto=environment.capabilities.crypto,
+        proof_authority=environment.capabilities.proof_authority,
+    )
+    cancel_calls: list[tuple[str, str]] = []
+    continuation_signal_calls: list[bool] = []
+
+    def cancel_now() -> None:
+        if cancel_calls:
+            return
+        clock_state["now"] = datetime(
+            2026,
+            10,
+            16,
+            4 if cross_deadline else 2,
+            0,
+            31,
+            tzinfo=timezone.utc,
+        )
+        cancel_outcome = cancellation.cancel_owned(actor, task_id)
+        cancel_calls.append((cancel_stage, cancel_outcome))
+        assert cancel_outcome == ("terminal_projection" if cross_deadline else "settled")
+
+    stores: list[StoredMedia] = []
+    fetch_calls: list[bool] = []
+
+    class Fetcher:
+        async def fetch_public(self, reference, *, max_bytes, timeout_seconds):
+            fetch_calls.append(True)
+            cancel_now()
+            return PreparedReference(
+                kind="bytes",
+                locator=None,
+                content=_PNG,
+                media_type="image/png",
+            )
+
+    provider_body = (
+        json.dumps(
+            {"data": [{"url": "https://cdn.example.test/original.png"}]}
+        ).encode("utf-8")
+        if cancel_stage == "media_fetch"
+        else _provider_body()
+    )
+    runtime_config, provider_calls = _runtime_configuration(
+        environment,
+        provider_body,
+        stores,
+        public_media_fetcher_factory=Fetcher if cancel_stage == "media_fetch" else None,
+        media_store_factory=lambda: _Storage(
+            stores,
+            on_store=(
+                (lambda _stored: cancel_now())
+                if cancel_stage == "media_store"
+                else None
+            ),
+        ),
+    )
+    runtime_config = replace(
+        runtime_config,
+        db_clock=lambda: clock_state["now"],
+        http_client_factory=lambda: _HttpClientContext(
+            _HttpClient(provider_body, 200, provider_calls)
+        ),
+    )
+
+    if cancel_stage == "before_complete":
+        original_complete = SqlAlchemyImageSingleResults.complete
+
+        def cancel_before_complete(self, *args, **kwargs):
+            cancel_now()
+            return original_complete(self, *args, **kwargs)
+
+        monkeypatch.setattr(
+            SqlAlchemyImageSingleResults, "complete", cancel_before_complete
+        )
+
+    record_calls: list[tuple[object, ...]] = []
+    original_record = SqlAlchemyImageSingleCancellation.record_original_result
+
+    def capture_record(self, *args):
+        outcome = original_record(self, *args)
+        record_calls.append((self, args))
+        return outcome
+
+    monkeypatch.setattr(
+        SqlAlchemyImageSingleCancellation, "record_original_result", capture_record
+    )
+    original_allows_continuation = (
+        SqlAlchemyImageSingleCancellation.allows_original_result_continuation
+    )
+
+    def signal_lost_claim_after_storage(self, claim, *args):
+        if (
+            cancel_stage == "media_store"
+            and cancel_calls
+            and not continuation_signal_calls
+        ):
+            claim.local_lost_signal.set()
+            continuation_signal_calls.append(True)
+        return original_allows_continuation(self, claim, *args)
+
+    monkeypatch.setattr(
+        SqlAlchemyImageSingleCancellation,
+        "allows_original_result_continuation",
+        signal_lost_claim_after_storage,
+    )
+    runtime = build_generation_worker_runtime(
+        GenerationWorkerConfiguration(runtime_config, environment.capabilities)
+    )
+    outcome = runtime.run_claimed_once("image-single")
+
+    assert len(provider_calls) == 1
+    assert provider_calls[0]["method"] == "POST"
+    assert cancel_calls == [
+        (cancel_stage, "terminal_projection" if cross_deadline else "settled")
+    ]
+    assert continuation_signal_calls == (
+        [True] if cancel_stage == "media_store" else []
+    )
+    assert len(stores) == 1
+    assert fetch_calls == ([True] if cancel_stage == "media_fetch" else [])
+    assert not isinstance(outcome, str), outcome
+    assert len(record_calls) == 1
+    assert record_calls[0][0].record_original_result(*record_calls[0][1]) == outcome
+
+    with Session(environment.engine) as reader:
+        task = reader.execute(
+            select(AITaskRow).where(AITaskRow.id == task_id)
+        ).scalar_one()
+        unit = reader.execute(
+            select(BillingUnitRow).where(BillingUnitRow.task_id == task_id)
+        ).scalar_one()
+        evidence = reader.execute(
+            select(ResultEvidenceRow.__table__).where(
+                ResultEvidenceRow.__table__.c.submission_id == outcome.submission_id
+            )
+        ).mappings().one()
+        receipt = reader.execute(
+            select(GenerationResultReceiptRow.__table__).where(
+                GenerationResultReceiptRow.__table__.c.task_id == task_id
+            )
+        ).mappings().one()
+        task_result = json.loads(task.result)
+        assert task.status == ("failed" if cross_deadline else "cancelled")
+        assert task_result["code"] == (
+            "result_unconfirmed" if cross_deadline else "user_cancelled"
+        )
+        assert task_result["result_ref"] == receipt["result_ref"]
+        assert task_result["url"] == receipt["recoverable_locator"] == stores[0].locator
+        assert unit.billing_status == ("refunded" if cross_deadline else "charged")
+        assert unit.result_status == ("failed" if cross_deadline else "succeeded")
+        assert unit.refunded_amount == (unit.debited_amount if cross_deadline else 0)
+        assert evidence["validity"] == "valid"
+        assert evidence["result_location"] == stores[0].locator
+        assert receipt["automatic_application_allowed"] is False
+        assert receipt["late_disposition"] == (
+            "stopped_late_generation" if cross_deadline else "user_cancelled"
+        )
+        assert receipt["policy_stop_disposition"] is None
+        assert reader.execute(
+            select(func.count()).select_from(GenerationResultReceiptRow).where(
+                GenerationResultReceiptRow.task_id == task_id
+            )
+        ).scalar_one() == 1
+        assert reader.execute(
+            select(func.count()).select_from(ResultEvidenceRow).where(
+                ResultEvidenceRow.submission_id == outcome.submission_id
+            )
+        ).scalar_one() == 1
+        assert reader.execute(
+            select(func.count()).select_from(CreditLogRow).where(
+                CreditLogRow.task_id == task_id,
+                CreditLogRow.type == "refund",
+            )
+        ).scalar_one() == (1 if cross_deadline else 0)
+
+
+@pytest.mark.parametrize("cross_deadline", (False, True))
+def test_provider_rejection_is_settled_when_cancel_races_failure_writer(
+    tmp_path: Path, monkeypatch, cross_deadline: bool
+) -> None:
+    environment, task_id = _admitted_image_task(
+        tmp_path, monkeypatch, "image-worker-rejection-cancel-inside-fail"
+    )
+    with Session(environment.engine) as reader:
+        owner_id = reader.execute(
+            select(AITaskRow.user_id).where(AITaskRow.id == task_id)
+        ).scalar_one()
+    actor = TrustedActor(user_id=owner_id)
+    clock_state = {"now": datetime(2026, 10, 16, 2, 0, 30, tzinfo=timezone.utc)}
+    cancellation = SqlAlchemyImageSingleCancellation(
+        session_factory=lambda: Session(environment.engine),
+        db_clock=lambda: clock_state["now"],
+        id_factory=lambda: "image-cancel-failure-race",
+        crypto=environment.capabilities.crypto,
+        proof_authority=environment.capabilities.proof_authority,
+    )
+    stores: list[StoredMedia] = []
+    runtime_config, provider_calls = _runtime_configuration(
+        environment, _provider_body(), stores
+    )
+    runtime_config = replace(
+        runtime_config,
+        db_clock=lambda: clock_state["now"],
+        http_client_factory=lambda: _HttpClientContext(
+            _HttpClient(b'{"error":"rejected"}', 400, provider_calls)
+        ),
+    )
+    original_fail = SqlAlchemyImageSingleResults.fail
+    cancel_calls: list[str] = []
+    ack_state = {"raised": False}
+    original_record_failure = (
+        SqlAlchemyImageSingleCancellation.record_original_provider_failure
+    )
+    record_calls: list[tuple[object, tuple[object, ...], dict[str, object], str]] = []
+
+    def lose_failure_commit_ack(_session) -> None:
+        if not ack_state["raised"]:
+            ack_state["raised"] = True
+            raise RuntimeError("synthetic provider-failure commit acknowledgement loss")
+
+    def capture_record_failure(self, *args, **kwargs):
+        outcome = original_record_failure(self, *args, **kwargs)
+        record_calls.append((self, args, kwargs, outcome))
+        return outcome
+
+    monkeypatch.setattr(
+        SqlAlchemyImageSingleCancellation,
+        "record_original_provider_failure",
+        capture_record_failure,
+    )
+
+    def cancel_inside_fail(self, claim, *args, **kwargs):
+        if not cancel_calls:
+            clock_state["now"] = datetime(
+                2026,
+                10,
+                16,
+                4 if cross_deadline else 2,
+                0,
+                31,
+                tzinfo=timezone.utc,
+            )
+            expected_cancel = "terminal_projection" if cross_deadline else "settled"
+            assert cancellation.cancel_owned(actor, task_id) == expected_cancel
+            claim.local_lost_signal.set()
+            cancel_calls.append("cancelled-after-live-check")
+            event.listen(Session, "after_commit", lose_failure_commit_ack)
+        return original_fail(self, claim, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyImageSingleResults, "fail", cancel_inside_fail)
+    runtime = build_generation_worker_runtime(
+        GenerationWorkerConfiguration(runtime_config, environment.capabilities)
+    )
+    try:
+        outcome = runtime.run_claimed_once("image-single")
+    finally:
+        event.remove(Session, "after_commit", lose_failure_commit_ack)
+
+    assert len(provider_calls) == 1
+    assert provider_calls[0]["method"] == "POST"
+    assert stores == []
+    assert cancel_calls == ["cancelled-after-live-check"]
+    assert outcome == "recorded"
+    assert ack_state["raised"]
+    assert len(record_calls) == 1
+    assert record_calls[0][3] == "recorded"
+    assert record_calls[0][0].record_original_provider_failure(
+        *record_calls[0][1], **record_calls[0][2]
+    ) == "recorded"
+    with Session(environment.engine) as reader:
+        task = reader.execute(
+            select(AITaskRow).where(AITaskRow.id == task_id)
+        ).scalar_one()
+        unit = reader.execute(
+            select(BillingUnitRow).where(BillingUnitRow.task_id == task_id)
+        ).scalar_one()
+        evidence_rows = reader.execute(
+            select(ResultEvidenceRow.__table__).where(
+                ResultEvidenceRow.__table__.c.step_id.in_(
+                    select(ExecutionStepRow.__table__.c.id).where(
+                        ExecutionStepRow.__table__.c.billing_unit_id == unit.id
+                    )
+                )
+            )
+        ).mappings().all()
+        assert task.status == ("failed" if cross_deadline else "cancelled")
+        task_result = json.loads(task.result)
+        if cross_deadline:
+            assert task_result["code"] == "result_unconfirmed"
+        assert task_result["provider_failure"]["code"] == "provider_rejected"
+        assert unit.billing_status == ("refunded" if cross_deadline else "charged")
+        assert unit.refunded_amount == (unit.debited_amount if cross_deadline else 0)
+        assert len(evidence_rows) == 1
+        assert evidence_rows[0]["evidence_kind"] == "provider_failure"
+        assert reader.execute(
+            select(func.count()).select_from(GenerationResultReceiptRow).where(
+                GenerationResultReceiptRow.task_id == task_id
+            )
+        ).scalar_one() == 0
+        assert reader.execute(
+            select(func.count()).select_from(CreditLogRow).where(
+                CreditLogRow.task_id == task_id,
+                CreditLogRow.type == "refund",
+            )
+        ).scalar_one() == (1 if cross_deadline else 0)
+
+    def resolve_actor(_request) -> TrustedActor:
+        return actor
+
+    app = FastAPI()
+    app.include_router(
+        build_task_observation_router(
+            uow_factory=lambda: SqlAlchemyTaskObservationUnitOfWork(
+                Session(environment.engine)
+            ),
+            resolve_account_actor=resolve_actor,
+            resolve_active_actor=resolve_actor,
+            image_single_cancellation=cancellation,
+        )
+    )
+    owner_receipt = _send_task_observation(app, f"/api/chat/tasks?task_id={task_id}")
+    assert owner_receipt.status_code == 200
+    assert json.loads(owner_receipt.json()["result"]) == task_result
+    environment.engine.dispose()
+
+
+def test_cancelled_result_continuation_rejects_wrong_owner_generation_and_intent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    environment, claim = _claimed_image_task(
+        tmp_path, monkeypatch, "image-cancel-result-proof-rejects-mismatch"
+    )
+    prepared = _intents(environment).prepare(claim)
+    assert prepared.disposition == "committed"
+    assert prepared.intent is not None and prepared.verified_input is not None
+    owner_id = claim.scope.user_id
+    cancellation = SqlAlchemyImageSingleCancellation(
+        session_factory=lambda: Session(environment.engine),
+        db_clock=lambda: datetime(2026, 10, 16, 2, 0, 31, tzinfo=timezone.utc),
+        id_factory=lambda: "image-cancel-result-proof",
+        crypto=environment.capabilities.crypto,
+        proof_authority=environment.capabilities.proof_authority,
+    )
+    assert cancellation.cancel_owned(TrustedActor(user_id=owner_id), claim.scope.task_id) == "settled"
+    stored = StoredMedia(
+        locator="https://media.example.test/managed/cancelled-image.png",
+        content_digest=hashlib.sha256(_PNG).hexdigest(),
+        media_type="image/png",
+        size_bytes=len(_PNG),
+    )
+    fulfilled_at = datetime(2026, 10, 16, 2, 0, 31, tzinfo=timezone.utc)
+
+    wrong_owner = replace(
+        claim,
+        scope=replace(claim.scope, user_id="different-owner"),
+    )
+    wrong_generation = replace(
+        claim,
+        execution_generation=claim.execution_generation + 1,
+    )
+    wrong_intent = replace(prepared.intent, request_digest="0" * 64)
+    assert cancellation.record_original_result(
+        wrong_owner, prepared.intent, prepared.verified_input, stored, fulfilled_at
+    ) == "ownership_lost"
+    assert cancellation.record_original_result(
+        wrong_generation, prepared.intent, prepared.verified_input, stored, fulfilled_at
+    ) == "ownership_lost"
+    assert cancellation.record_original_result(
+        claim, wrong_intent, prepared.verified_input, stored, fulfilled_at
+    ) == "ownership_lost"
+
+    with Session(environment.engine) as reader:
+        task = reader.execute(
+            select(AITaskRow).where(AITaskRow.id == claim.scope.task_id)
+        ).scalar_one()
+        unit = reader.execute(
+            select(BillingUnitRow).where(BillingUnitRow.task_id == claim.scope.task_id)
+        ).scalar_one()
+        assert task.status == "cancelled"
+        assert task.billing_status == unit.billing_status == "charged"
+        assert unit.refunded_amount == 0
+        assert reader.execute(
+            select(func.count()).select_from(GenerationResultReceiptRow)
+        ).scalar_one() == 0
+        assert reader.execute(
+            select(func.count()).select_from(ResultEvidenceRow)
+        ).scalar_one() == 0
+        assert reader.execute(
+            select(func.count()).select_from(CreditLogRow).where(
+                CreditLogRow.task_id == claim.scope.task_id,
+                CreditLogRow.type == "refund",
+            )
+        ).scalar_one() == 0
     environment.engine.dispose()
 
 

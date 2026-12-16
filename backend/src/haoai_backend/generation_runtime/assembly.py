@@ -8,6 +8,9 @@ from haoai_backend.generation_contracts.ports import GenerationRuntimeConfig, In
 from haoai_backend.generation_credentials.application import RegistryCapabilities
 from haoai_backend.generation_credentials.domain import CredentialCrypto, HmacProofAuthority
 from haoai_backend.generation_core.claims import SqlAlchemyImageSingleClaims
+from haoai_backend.generation_core.image_single_cancellation import (
+    SqlAlchemyImageSingleCancellation,
+)
 from haoai_backend.generation_core.image_single_recovery import (
     SqlAlchemyImageSingleRecovery,
 )
@@ -45,6 +48,14 @@ def build_generation_worker_runtime(
     if not _image_single_registry_ready(configuration.registry_capabilities):
         return build_runtime(dependencies, ())
 
+    cancellation = SqlAlchemyImageSingleCancellation(
+        dependencies.session_factory,
+        dependencies.db_clock,
+        dependencies.id_factory,
+        configuration.registry_capabilities.crypto,
+        configuration.registry_capabilities.proof_authority,
+    )
+
     factory = RegisteredExecutorFactory(
         task_type="image-single",
         execution_port_factory=lambda: SqlAlchemyImageSingleClaims(
@@ -55,6 +66,7 @@ def build_generation_worker_runtime(
         executor_factory=lambda: ImageSingleExecutor(
             dependencies,
             configuration.registry_capabilities,
+            cancellation,
         ),
         recovery_factory=lambda: SqlAlchemyImageSingleRecovery(
             dependencies.session_factory,

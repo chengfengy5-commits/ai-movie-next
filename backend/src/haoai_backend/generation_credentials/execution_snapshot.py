@@ -225,6 +225,21 @@ class PersistedImageExecutionBinding:
 
 
 @dataclass(frozen=True, slots=True)
+class AuthenticatedImageExecutionFacts:
+    """Original sealed execution facts, without live Provider credentials."""
+
+    task_id: str
+    unit_id: str
+    step_id: str
+    prepared_payload_id: str
+    server_attempt_id: str
+    task_model_name: str
+    snapshot: FrozenExecutionSnapshot = field(repr=False)
+    credential_binding: CredentialBinding = field(repr=False)
+    references: tuple[ReferenceInput, ...] = field(default=(), repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedImageExecutionInput:
     """Authenticated inputs; display name is distinct from the frozen wire model."""
 
@@ -248,16 +263,66 @@ def read_original_image_single_execution_input(
     crypto: CredentialCrypto,
     proof_authority: HmacProofAuthority,
 ) -> VerifiedImageExecutionInput | None:
-    """Reopen only the payload bound to this image.single graph and original key.
+    """Reopen the sealed execution facts and require currently usable credentials."""
 
-    A legacy four-field step snapshot is deliberately unresolved. This reader
-    performs no repair, fee change, network request, or durable write.
+    if type(registry) is not CredentialRegistry:
+        return None
+    facts = read_original_image_single_execution_facts(
+        session,
+        binding,
+        crypto=crypto,
+        proof_authority=proof_authority,
+    )
+    if facts is None:
+        return None
+    try:
+        provider_credential = registry.resolve_original_credential(
+            facts.credential_binding,
+            "create",
+        )
+        if (
+            type(provider_credential) is not BoundCredential
+            or provider_credential.provider != facts.credential_binding.provider
+            or provider_credential.principal_id
+            != facts.credential_binding.original_principal_id
+        ):
+            return None
+        return VerifiedImageExecutionInput(
+            task_id=facts.task_id,
+            unit_id=facts.unit_id,
+            step_id=facts.step_id,
+            prepared_payload_id=facts.prepared_payload_id,
+            server_attempt_id=facts.server_attempt_id,
+            task_model_name=facts.task_model_name,
+            snapshot=facts.snapshot,
+            credential_binding=facts.credential_binding,
+            provider_credential=provider_credential,
+            references=facts.references,
+        )
+    except (GenerationError, KeyError, TypeError, ValueError, UnicodeError):
+        return None
+    except Exception:
+        # Current credential state must still authorize new Provider execution.
+        return None
+
+
+def read_original_image_single_execution_facts(
+    session: Session,
+    binding: PersistedImageExecutionBinding,
+    *,
+    crypto: CredentialCrypto,
+    proof_authority: HmacProofAuthority,
+) -> AuthenticatedImageExecutionFacts | None:
+    """Verify the original sealed payload without requiring live credentials.
+
+    This reader authenticates the existing Task/Unit/Step/Submission and the
+    producer-sealed payload only. Its result cannot authorize Provider work;
+    execution must use ``read_original_image_single_execution_input``.
     """
 
     if (
         not isinstance(session, Session)
         or type(binding) is not PersistedImageExecutionBinding
-        or type(registry) is not CredentialRegistry
         or type(crypto) is not CredentialCrypto
         or type(proof_authority) is not HmacProofAuthority
         or not crypto.ready()
@@ -350,17 +415,7 @@ def read_original_image_single_execution_input(
             binding_version=str(row["binding_version"]),
             rotation_provenance=provenance["rotation_proof_ref"],
         )
-        provider_credential = registry.resolve_original_credential(
-            credential_binding,
-            "create",
-        )
-        if (
-            type(provider_credential) is not BoundCredential
-            or provider_credential.provider != row["provider"]
-            or provider_credential.principal_id != row["principal_id"]
-        ):
-            return None
-        return VerifiedImageExecutionInput(
+        return AuthenticatedImageExecutionFacts(
             task_id=binding.task_id,
             unit_id=binding.unit_id,
             step_id=binding.step_id,
@@ -369,13 +424,12 @@ def read_original_image_single_execution_input(
             task_model_name=binding.task_model_name,
             snapshot=snapshot,
             credential_binding=credential_binding,
-            provider_credential=provider_credential,
             references=references,
         )
     except (GenerationError, KeyError, TypeError, ValueError, UnicodeError):
         return None
     except Exception:
-        # SQL, crypto, and registry failures are safe unresolved outcomes.
+        # SQL, crypto, and producer-proof failures remain unresolved.
         return None
 
 
@@ -918,7 +972,9 @@ def _is_digest(value: object) -> bool:
 
 
 __all__ = [
+    "AuthenticatedImageExecutionFacts",
     "PersistedImageExecutionBinding",
     "VerifiedImageExecutionInput",
+    "read_original_image_single_execution_facts",
     "read_original_image_single_execution_input",
 ]

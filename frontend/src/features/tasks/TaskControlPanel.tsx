@@ -104,6 +104,7 @@ export function TaskControlPanel(props: TaskControlPanelProps) {
       {confirming && state.canSend && (
         <div className="task-detail-readonly-note" role="group" aria-label="确认取消请求">
           <p>将向服务端发送一次取消请求。任务结果可能仍在处理，取消请求不代表上游已停止或会退款。</p>
+          <p>已开始的计费单元会保留已扣费用；尚未开始的单元按实际预扣退款。若退款资格已先成立，取消不会撤销原退款。</p>
           <button className="primary-button" disabled={busy} onClick={() => void state.confirmCancellation()} type="button">
             确认并请求取消
           </button>

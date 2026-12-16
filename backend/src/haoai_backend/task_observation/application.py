@@ -33,6 +33,7 @@ from .ports import (
     FrameOptimizeCancellationPort,
     FrameReviewCancellationPort,
     HaoaiGroupCancellationPort,
+    ImageSingleCancellationPort,
     TaskCancellationWriter,
     TaskObservationUnitOfWork,
     TaskRow,
@@ -110,6 +111,7 @@ def get_task_controls(
     frame_review_cancellation: FrameReviewCancellationPort | None = None,
     frame_optimize_cancellation: FrameOptimizeCancellationPort | None = None,
     haoai_group_cancellation: HaoaiGroupCancellationPort | None = None,
+    image_single_cancellation: ImageSingleCancellationPort | None = None,
 ) -> dict[str, Any]:
     """Return a fresh, owner-scoped snapshot of the available cancel action."""
 
@@ -195,6 +197,35 @@ def get_task_controls(
             return _task_controls_response(task_id, status, "runtime_unavailable")
 
     task_type = _value(task, "type")
+    image_single_candidate = (
+        task_type == "image-single"
+        or _image_single_task_hint(request_data)
+        or any(_image_single_unit_hint(unit) for unit in units)
+    )
+    if image_single_candidate:
+        if task_type != "image-single":
+            return _task_controls_response(task_id, status, "unsafe_task_graph")
+        if image_single_cancellation is None:
+            return _task_controls_response(task_id, status, "runtime_unavailable")
+        try:
+            image_status, image_reason = image_single_cancellation.inspect_controls(
+                actor, task_id
+            )
+        except Exception:
+            image_status, image_reason = None, "unsafe_task_graph"
+        if (
+            image_reason
+            not in {"not_selected", "available", "already_requested", "terminal", "unsafe_task_graph"}
+            or (image_status is not None and not isinstance(image_status, str))
+            or image_reason == "not_selected"
+        ):
+            image_status, image_reason = None, "unsafe_task_graph"
+        return _task_controls_response(
+            task_id,
+            image_status if image_status is not None else status,
+            image_reason,
+        )
+
     group_hint = _registered_haoai_group_candidate(request_data)
     group_unit_hint = any(_haoai_group_unit_hint(unit) for unit in units)
     if group_hint or group_unit_hint:
@@ -510,6 +541,7 @@ def request_batch_optimize_cancel(
     frame_review_cancellation: FrameReviewCancellationPort | None = None,
     frame_optimize_cancellation: FrameOptimizeCancellationPort | None = None,
     haoai_group_cancellation: HaoaiGroupCancellationPort | None = None,
+    image_single_cancellation: ImageSingleCancellationPort | None = None,
 ) -> dict[str, Any]:
     """Route registered reviews through their own transaction, preserving legacy order."""
     if factory is None:
@@ -519,6 +551,7 @@ def request_batch_optimize_cancel(
         and frame_review_cancellation is None
         and frame_optimize_cancellation is None
         and haoai_group_cancellation is None
+        and image_single_cancellation is None
     ):
         raise TaskObservationUnavailable("任务取消服务尚未接线")
 
@@ -529,6 +562,29 @@ def request_batch_optimize_cancel(
 
         task_type = _value(task, "type")
         request_data = _object_mapping(_value(task, "request_data"))
+        image_single_hint = (
+            task_type == "image-single" or _image_single_task_hint(request_data)
+        )
+        try:
+            image_units = uow.list_task_billing_units(task_id)
+        except Exception:
+            image_units = None
+            if image_single_hint:
+                return "image-single", {
+                    "task_id": _value(task, "id"),
+                    "status": _value(task, "status"),
+                    "selected": task_type == "image-single",
+                }
+        if image_units is not None:
+            image_single_hint = image_single_hint or any(
+                _image_single_unit_hint(unit) for unit in image_units
+            )
+        if image_single_hint:
+            return "image-single", {
+                "task_id": _value(task, "id"),
+                "status": _value(task, "status"),
+                "selected": task_type == "image-single",
+            }
         haoai_group_hint = _registered_haoai_group_candidate(request_data)
         if task_type == "video-single":
             try:
@@ -609,6 +665,22 @@ def request_batch_optimize_cancel(
     route, value = _run_read_only(factory, operation)
     if route == "legacy":
         return value
+    if route == "image-single":
+        if image_single_cancellation is None:
+            raise TaskObservationUnavailable("image.single 取消服务尚未接线")
+        if not value["selected"]:
+            raise TaskObservationUnavailable("任务类型与 image.single graph 不一致")
+        outcome = image_single_cancellation.cancel_owned(actor, value["task_id"])
+        if outcome in {"settled", "retained"}:
+            signal = signal_registry.get(value["task_id"]) if signal_registry is not None else None
+            if signal:
+                signal.set()
+            return {"task_id": value["task_id"], "status": "cancelling"}
+        if outcome == "terminal_projection":
+            return {"task_id": value["task_id"], "status": value["status"]}
+        if outcome == "not_selected":
+            raise TaskObservationNotFound("任务不存在")
+        raise TaskObservationUnavailable("image.single 取消状态暂时无法安全确认")
     if route == "haoai-group-invalid":
         raise TaskObservationUnavailable("视频任务记录无法通过安全校验")
     if route in {"haoai-group", "haoai-group-probe"}:
@@ -704,6 +776,24 @@ def _registered_haoai_group_candidate(
         request_data.get("step_graph_version") == version
         or request_data.get("graph_version") == version
     )
+
+
+def _image_single_task_hint(
+    request_data: Mapping[str, Any] | None,
+) -> bool:
+    if request_data is None:
+        return False
+    return (
+        request_data.get("operation") == "image.single"
+        or request_data.get("graph_version") == "image-single-v1"
+        or request_data.get("step_graph_version") == "image-single-v1"
+    )
+
+
+def _image_single_unit_hint(unit: TaskValue) -> bool:
+    return _value(unit, "operation") == "image.single" or _value(
+        unit, "step_graph_version"
+    ) == "image-single-v1"
 
 
 def _haoai_group_unit_hint(unit: TaskValue | None) -> bool:
