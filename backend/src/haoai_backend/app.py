@@ -126,6 +126,9 @@ from .generation_core.haoai_group.cancellation import (
 from .generation_core.frame_optimize_cancellation import (
     SqlAlchemyFrameOptimizeCancellation,
 )
+from .generation_core.image_single_cancellation import (
+    SqlAlchemyImageSingleCancellation,
+)
 from .generation_contracts.errors import GenerationError
 from .generation_runtime.assembly import (
     GenerationWorkerConfiguration,
@@ -1066,6 +1069,26 @@ def create_app(
                 proof_authority=capabilities.proof_authority,
                 id_factory=video_single_worker_configuration.runtime.id_factory,
             )
+    image_single_cancellation = None
+    if (
+        generation_worker_configuration is not None
+        and effective_session_factory is not None
+        and generation_worker_configuration.runtime.session_factory
+        is effective_session_factory
+    ):
+        runtime_configuration = generation_worker_configuration.runtime
+        capabilities = generation_worker_configuration.registry_capabilities
+        if (
+            isinstance(capabilities.crypto, CredentialCrypto)
+            and isinstance(capabilities.proof_authority, HmacProofAuthority)
+        ):
+            image_single_cancellation = SqlAlchemyImageSingleCancellation(
+                session_factory=effective_session_factory,
+                db_clock=runtime_configuration.db_clock,
+                id_factory=runtime_configuration.id_factory,
+                crypto=capabilities.crypto,
+                proof_authority=capabilities.proof_authority,
+            )
     app.include_router(
         build_task_observation_router(
             uow_factory=task_uow_factory,
@@ -1076,6 +1099,7 @@ def create_app(
             frame_review_cancellation=frame_review_cancellation,
             frame_optimize_cancellation=frame_optimize_cancellation,
             haoai_group_cancellation=haoai_group_cancellation,
+            image_single_cancellation=image_single_cancellation,
         )
     )
     app.include_router(

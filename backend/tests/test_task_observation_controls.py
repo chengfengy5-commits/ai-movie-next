@@ -64,6 +64,12 @@ class CancellationPort:
         return "settled"
 
 
+class ImageSingleCancellationPort(CancellationPort):
+    def inspect_controls(self, actor: TrustedActor, task_id: str):
+        self.events.append(("inspect_controls", actor.user_id, task_id))
+        return "queued", "available"
+
+
 def _app(
     uow: ControlsUnitOfWork,
     events: list[tuple[Any, ...]],
@@ -71,6 +77,7 @@ def _app(
     frame_review: Any = None,
     frame_optimize: Any = None,
     haoai_group: Any = None,
+    image_single: Any = None,
 ) -> FastAPI:
     def factory() -> ControlsUnitOfWork:
         events.append(("open",))
@@ -91,6 +98,7 @@ def _app(
         frame_review_cancellation=frame_review,
         frame_optimize_cancellation=frame_optimize,
         haoai_group_cancellation=haoai_group,
+        image_single_cancellation=image_single,
     )
     app = FastAPI()
     app.include_router(router)
@@ -231,7 +239,7 @@ def test_controls_reject_unsupported_task_family() -> None:
         TaskRecord(
             id="task-a",
             user_id="user-a",
-            type="image-single",
+            type="unsupported-family",
             status="processing",
             request_data="{}",
             created_at=NOW,
@@ -245,6 +253,105 @@ def test_controls_reject_unsupported_task_family() -> None:
         "allowed": False,
         "reason": "unsupported_operation",
     }
+
+
+def test_image_single_controls_fail_closed_without_runtime_adapter() -> None:
+    events: list[tuple[Any, ...]] = []
+    uow = ControlsUnitOfWork(
+        TaskRecord(
+            id="image-task-no-runtime",
+            user_id="user-a",
+            type="image-single",
+            status="processing",
+            request_data="{}",
+            created_at=NOW,
+        )
+    )
+
+    response = _send(
+        _app(uow, events),
+        "GET",
+        "/api/chat/tasks/image-task-no-runtime/controls",
+    )
+
+    assert response.status_code == 200
+    assert response.json()["cancel"] == {
+        "allowed": False,
+        "reason": "runtime_unavailable",
+    }
+    assert not any(event[0] in {"cancel_owned", "commit", "signal.set"} for event in events)
+
+
+def test_controls_select_registered_image_single_without_cancel_side_effects() -> None:
+    events: list[tuple[Any, ...]] = []
+    uow = ControlsUnitOfWork(
+        TaskRecord(
+            id="image-task-a",
+            user_id="user-a",
+            type="image-single",
+            status="queued",
+            request_data=json.dumps(
+                {
+                    "operation": "image.single",
+                    "step_graph_version": "image-single-v1",
+                }
+            ),
+            created_at=NOW,
+        )
+    )
+    uow.units = [
+        {"operation": "image.single", "step_graph_version": "image-single-v1"}
+    ]
+    port = ImageSingleCancellationPort(events)
+
+    response = _send(
+        _app(uow, events, image_single=port),
+        "GET",
+        "/api/chat/tasks/image-task-a/controls",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "task_id": "image-task-a",
+        "status": "queued",
+        "cancel": {"allowed": True, "reason": "available"},
+    }
+    assert not any(event[0] == "cancel_owned" for event in events)
+    assert uow.events[-2:] == [("rollback",), ("close",)]
+
+
+def test_image_single_cancel_routes_to_dedicated_port_without_legacy_writer() -> None:
+    events: list[tuple[Any, ...]] = []
+    uow = ControlsUnitOfWork(
+        TaskRecord(
+            id="image-task-a",
+            user_id="user-a",
+            type="image-single",
+            status="processing",
+            request_data=json.dumps(
+                {
+                    "operation": "image.single",
+                    "step_graph_version": "image-single-v1",
+                }
+            ),
+            created_at=NOW,
+        )
+    )
+    uow.units = [
+        {"operation": "image.single", "step_graph_version": "image-single-v1"}
+    ]
+    port = CancellationPort(events)
+    app = _app(uow, events, image_single=port)
+
+    response = _send(
+        app,
+        "POST",
+        "/api/chat/batch-optimize/image-task-a/cancel",
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"task_id": "image-task-a", "status": "cancelling"}
+    assert ("cancel_owned", "user-a", "image-task-a") in events
 
 
 def test_controls_supports_frame_review_and_rejects_conflicting_billing_graphs() -> None:

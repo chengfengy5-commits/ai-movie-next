@@ -18,6 +18,7 @@ from .ports import (
     FrameOptimizeCancellationPort,
     FrameReviewCancellationPort,
     HaoaiGroupCancellationPort,
+    ImageSingleCancellationPort,
     TaskCancellationWriter,
     UnitOfWorkFactory,
 )
@@ -43,6 +44,7 @@ def build_task_observation_router(
     frame_review_cancellation: FrameReviewCancellationPort | None = None,
     frame_optimize_cancellation: FrameOptimizeCancellationPort | None = None,
     haoai_group_cancellation: HaoaiGroupCancellationPort | None = None,
+    image_single_cancellation: ImageSingleCancellationPort | None = None,
 ) -> APIRouter:
     """Build task observation routes from explicit read/auth/cancel adapters."""
     router = APIRouter(prefix="/api/chat", tags=["task-observation"])
@@ -102,6 +104,7 @@ def build_task_observation_router(
             frame_review_cancellation,
             frame_optimize_cancellation,
             haoai_group_cancellation,
+            image_single_cancellation,
         )
 
     # Keep the literal route before parameterized routes if the set grows.
@@ -163,6 +166,7 @@ def build_task_observation_router(
             frame_review_cancellation,
             frame_optimize_cancellation,
             haoai_group_cancellation,
+            image_single_cancellation,
         )
 
     return router

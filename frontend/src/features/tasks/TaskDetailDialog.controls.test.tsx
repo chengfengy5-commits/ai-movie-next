@@ -203,6 +203,7 @@ describe("TaskDetailDialog task controls", () => {
     render(detail(api, onClose));
     await screen.findByText("取消能力来源");
     fireEvent.click(screen.getByRole("button", { name: "请求取消" }));
+    expect(screen.getByText(/已开始的计费单元会保留已扣费用/u)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "确认并请求取消" }));
 
     await within(screen.getByRole("region", { name: "任务操作与状态核对" })).findByText("completed");
